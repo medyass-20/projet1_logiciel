@@ -1,0 +1,479 @@
+diff --git a/Jenkinsfile b/Jenkinsfile
+--- a/Jenkinsfile
++++ b/Jenkinsfile
+@@ -1,139 +1,46 @@
+-// Les deux branches vérifient le SHA sélectionné par le job Multibranch.
+-def verifierJdk(String version) {
+-    def image = version == '17' ? env.IMAGE_MAVEN_17 : env.IMAGE_MAVEN_21
+-    def home = version == '17' ? env.JDK17_HOME : env.JDK21_HOME
+-    ws("${env.WORKSPACE}-jdk${version}") {
+-        deleteDir()
+-        checkout scm
+-        sh 'test "$(git rev-parse HEAD)" = "$REVISION"'
+-        withEnv(["VERSION_ATTENDUE=${version}"]) {
+-            if (image?.trim()) {
+-                docker.image(image).inside {
+-                    verifierMaven()
+-                }
+-            } else if (home?.trim()) {
+-                withEnv(["JAVA_HOME=${home}", "PATH+JDK=${home}/bin"]) {
+-                    verifierMaven()
+-                }
+-            } else {
+-                error "Définir IMAGE_MAVEN_${version} ou JDK${version}_HOME sur l'agent"
+-            }
+-        }
+-        if (version == '17') {
+-            recordCoverage tools: [[parser: 'JACOCO', pattern: 'target/site/jacoco/jacoco.xml']],
+-                failOnError: true
+-            stash name: 'compilation17', includes: 'target/classes/**,target/test-classes/**,target/site/jacoco/jacoco.xml,target/reservations-1.0.0.jar'
+-        }
+-    }
+-}
+-
+-def verifierMaven() {
+-    sh '''set -eu
+-        java -version
+-        mvn -version
+-        java -XshowSettings:properties -version 2>&1 | grep -F "java.specification.version = $VERSION_ATTENDUE"
+-        mvn -version | grep -F "Java version: $VERSION_ATTENDUE."
+-    '''
+-    try {
+-        sh 'mvn -B clean verify'
+-    } finally {
+-        junit testResults: 'target/surefire-reports/TEST-*.xml',
+-              checksName: "JUnit JDK ${env.VERSION_ATTENDUE}"
+-    }
+-}
+-
+ pipeline {
+     agent any
+-    options {
+-        skipDefaultCheckout()
+-        disableConcurrentBuilds()
+-        skipStagesAfterUnstable()
+-    }
+-    parameters {
+-        booleanParam(name: 'SEQUENTIEL', defaultValue: false, description: 'Mesure de référence du TP 5')
+-        string(name: 'PORT_TP', defaultValue: '18081', description: 'Port local attribué au binôme')
+-    }
++    options { skipDefaultCheckout() }
+     stages {
+-        stage('Révision') {
++        stage('Checkout') {
+             steps {
+                 deleteDir()
+                 checkout scm
+-                script { env.REVISION = sh(script: 'git rev-parse HEAD', returnStdout: true).trim() }
+-                echo "${env.JOB_NAME} #${env.BUILD_NUMBER} | SHA ${env.REVISION}"
++                sh 'echo "$JOB_NAME #$BUILD_NUMBER" && git rev-parse HEAD'
+             }
+         }
+-        stage('Deux JDK') {
+-            steps {
+-                script {
+-                    def jobs = [
+-                        'Java 17': { stage('JUnit JDK 17') { verifierJdk('17') } },
+-                        'Java 21': { stage('JUnit JDK 21') { verifierJdk('21') } }
+-                    ]
+-                    long debut = System.currentTimeMillis()
+-                    if (params.SEQUENTIEL) {
+-                        jobs['Java 17'].call()
+-                        jobs['Java 21'].call()
+-                    } else {
+-                        parallel jobs
+-                    }
+-                    echo "Durée des deux JDK en ms : ${System.currentTimeMillis() - debut}, SEQUENTIEL=${params.SEQUENTIEL}"
+-                }
++        stage('Vérification Maven') {
++            steps { sh 'mvn -B clean verify' }
++            post {
++                always { junit 'target/surefire-reports/TEST-*.xml' }
+             }
+         }
+-        stage('Résultats Java 17') {
++        stage('Couverture') {
+             steps {
+-                unstash 'compilation17'
+-                sh 'test -s target/site/jacoco/jacoco.xml && test -d target/classes'
++                recordCoverage tools: [[parser: 'JACOCO', pattern: 'target/site/jacoco/jacoco.xml']],
++                    failOnError: true
+             }
+         }
+         stage('Analyse SonarQube') {
+-            when { allOf { branch 'main'; not { changeRequest() }; expression { env.SONAR_INSTALLATION?.trim() } } }
+             steps {
+-                withSonarQubeEnv("${env.SONAR_INSTALLATION}") {
++                sh 'test -s target/site/jacoco/jacoco.xml && test -d target/classes'
++                withSonarQubeEnv('SonarQube-TP') {
+                     sh '''mvn -B org.sonarsource.scanner.maven:sonar-maven-plugin:4.0.0.4121:sonar \\
+                         -Dsonar.projectKey=reservations-code212 \\
+-                        -Dsonar.projectVersion=1.1.0 \\
++                        -Dsonar.projectVersion=1.0.0 \\
+                         -Dsonar.coverage.jacoco.xmlReportPaths=target/site/jacoco/jacoco.xml'''
+                 }
+             }
+         }
+         stage('Quality Gate') {
+-            when { allOf { branch 'main'; not { changeRequest() }; expression { env.SONAR_INSTALLATION?.trim() } } }
+             steps {
+                 timeout(time: 5, unit: 'MINUTES') {
+                     waitForQualityGate abortPipeline: true
+                 }
+             }
+         }
+-        stage('Archivage') {
+-            steps {
+-                sh 'sha256sum target/reservations-1.0.0.jar | tee target/reservations-1.0.0.jar.sha256'
+-                archiveArtifacts artifacts: 'target/reservations-1.0.0.jar*', fingerprint: true
+-                stash name: 'livraison', includes: 'target/reservations-1.0.0.jar*,ci/valider-jar.sh'
+-            }
+-        }
+-        stage('Approbation') {
+-            when {
+-                beforeInput true
+-                allOf { branch 'main'; not { changeRequest() } }
+-            }
+-            options { timeout(time: 5, unit: 'MINUTES') }
+-            input {
+-                id 'promotion'
+-                message 'Valider le lancement local du JAR archivé ?'
+-                ok 'Promouvoir'
+-            }
+-            steps { echo 'Approbation reçue' }
+-        }
+-        stage('Validation locale') {
+-            when { allOf { branch 'main'; not { changeRequest() } } }
+-            steps {
+-                dir('validation') {
+-                    deleteDir()
+-                    unstash 'livraison'
+-                    sh 'sh ci/valider-jar.sh "$PORT_TP"'
+-                }
+-            }
++        stage('Livraison de démonstration') {
++            steps { archiveArtifacts artifacts: 'target/reservations-1.0.0.jar', fingerprint: true }
+         }
+     }
+ }
+diff --git a/pom.xml b/pom.xml
+--- a/pom.xml
++++ b/pom.xml
+@@ -7,8 +7,6 @@
+   <properties>
+     <maven.compiler.release>17</maven.compiler.release>
+     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+-    <project.build.outputTimestamp>2026-12-30T00:00:00Z</project.build.outputTimestamp>
+-    <couverture.lignes>0.90</couverture.lignes>
+     <junit.version>5.11.4</junit.version>
+   </properties>
+   <dependencies>
+@@ -53,25 +51,6 @@
+             <phase>verify</phase>
+             <goals><goal>report</goal></goals>
+           </execution>
+-          <execution>
+-            <id>seuil-lignes</id>
+-            <phase>verify</phase>
+-            <goals><goal>check</goal></goals>
+-            <configuration>
+-              <rules>
+-                <rule>
+-                  <element>BUNDLE</element>
+-                  <limits>
+-                    <limit>
+-                      <counter>LINE</counter>
+-                      <value>COVEREDRATIO</value>
+-                      <minimum>${couverture.lignes}</minimum>
+-                    </limit>
+-                  </limits>
+-                </rule>
+-              </rules>
+-            </configuration>
+-          </execution>
+         </executions>
+       </plugin>
+     </plugins>
+diff --git a/src/main/java/ma/uca/code212/Application.java b/src/main/java/ma/uca/code212/Application.java
+--- a/src/main/java/ma/uca/code212/Application.java
++++ b/src/main/java/ma/uca/code212/Application.java
+@@ -13,11 +13,6 @@
+ 
+     public static void main(String[] args) throws IOException {
+         int port = args.length == 0 ? 8080 : Integer.parseInt(args[0]);
+-        var serveur = demarrer(port);
+-        System.out.println("Code 212 : http://127.0.0.1:" + serveur.getAddress().getPort());
+-    }
+-
+-    static HttpServer demarrer(int port) throws IOException {
+         var service = new ServiceReservations();
+         var debut = LocalDateTime.of(2026, 12, 15, 9, 0);
+         service.reserver("CAM-01", "Equipe demo", debut, debut.plusHours(1));
+@@ -38,7 +33,7 @@
+             repondre(exchange, "/reservations", liste);
+         });
+         serveur.start();
+-        return serveur;
++        System.out.println("Code 212 : http://127.0.0.1:" + serveur.getAddress().getPort());
+     }
+ 
+     private static void repondre(HttpExchange exchange, String route, String contenu)
+diff --git a/src/main/java/ma/uca/code212/Planning.java b/src/main/java/ma/uca/code212/Planning.java
+deleted file mode 100644
+--- a/src/main/java/ma/uca/code212/Planning.java
++++ /dev/null
+@@ -1,61 +0,0 @@
+-package ma.uca.code212;
+-
+-import java.time.Duration;
+-import java.time.LocalDateTime;
+-import java.util.ArrayList;
+-import java.util.List;
+-import java.util.Objects;
+-
+-/** Calcule les intervalles libres dans une fenêtre [début, fin[. */
+-public final class Planning {
+-    private Planning() {}
+-
+-    public record Creneau(LocalDateTime debut, LocalDateTime fin) {
+-        public Creneau {
+-            if (!debut.isBefore(fin)) {
+-                throw new IllegalArgumentException("Intervalle vide ou inversé");
+-            }
+-        }
+-
+-        public Duration duree() {
+-            return Duration.between(debut, fin);
+-        }
+-    }
+-
+-    public static List<Creneau> disponibilites(ServiceReservations service, String code,
+-                                              Creneau fenetre, Duration minimum) {
+-        Objects.requireNonNull(fenetre, "Fenêtre obligatoire");
+-        if (minimum.isNegative() || minimum.isZero()) {
+-            throw new IllegalArgumentException("Durée minimale strictement positive");
+-        }
+-        if (code == null || !service.catalogue().containsKey(code)) {
+-            throw new IllegalArgumentException("Matériel inconnu");
+-        }
+-        var occupations = new ArrayList<>(service.listerParMateriel(code));
+-        occupations.sort(java.util.Comparator.comparing(Reservation::debut));
+-        List<Creneau> libres = new ArrayList<>();
+-        var curseur = fenetre.debut();
+-        for (Reservation r : occupations) {
+-            if (!r.fin().isAfter(curseur)) {
+-                continue;
+-            }
+-            if (!r.debut().isBefore(fenetre.fin())) {
+-                break;
+-            }
+-            ajouterSiPossible(libres, curseur, r.debut(), minimum);
+-            curseur = r.fin();
+-        }
+-        ajouterSiPossible(libres, curseur, fenetre.fin(), minimum);
+-        return List.copyOf(libres);
+-    }
+-
+-    private static void ajouterSiPossible(List<Creneau> libres, LocalDateTime debut,
+-                                          LocalDateTime fin, Duration minimum) {
+-        if (debut.isBefore(fin)) {
+-            var intervalle = new Creneau(debut, fin);
+-            if (intervalle.duree().compareTo(minimum) >= 0) {
+-                libres.add(intervalle);
+-            }
+-        }
+-    }
+-}
+diff --git a/src/test/java/ma/uca/code212/ApplicationTest.java b/src/test/java/ma/uca/code212/ApplicationTest.java
+deleted file mode 100644
+--- a/src/test/java/ma/uca/code212/ApplicationTest.java
++++ /dev/null
+@@ -1,70 +0,0 @@
+-package ma.uca.code212;
+-
+-import com.sun.net.httpserver.HttpServer;
+-import java.net.URI;
+-import java.net.http.HttpClient;
+-import java.net.http.HttpRequest;
+-import java.net.http.HttpResponse;
+-import java.time.Duration;
+-import org.junit.jupiter.api.*;
+-
+-import static org.junit.jupiter.api.Assertions.*;
+-
+-class ApplicationTest {
+-    private static HttpServer serveur;
+-    private static final HttpClient client = HttpClient.newBuilder()
+-        .connectTimeout(Duration.ofSeconds(5)).build();
+-
+-    @BeforeAll
+-    static void demarrer() throws Exception {
+-        serveur = Application.demarrer(0);
+-    }
+-
+-    @AfterAll
+-    static void arreter() {
+-        if (serveur != null) {
+-            serveur.stop(0);
+-        }
+-    }
+-
+-    private HttpResponse<String> requete(String methode, String chemin) throws Exception {
+-        var uri = URI.create("http://127.0.0.1:" + serveur.getAddress().getPort() + chemin);
+-        var req = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(5))
+-            .method(methode, HttpRequest.BodyPublishers.noBody()).build();
+-        return client.send(req, HttpResponse.BodyHandlers.ofString());
+-    }
+-
+-    @Test
+-    void sante() throws Exception {
+-        var r = requete("GET", "/health");
+-        assertEquals(200, r.statusCode());
+-        assertEquals("ok\n", r.body());
+-    }
+-
+-    @Test
+-    void catalogueTrieEnUtf8() throws Exception {
+-        var r = requete("GET", "/materiels");
+-        assertEquals(200, r.statusCode());
+-        assertEquals("3D-01 Imprimante 3D\nCAM-01 Caméra\nVR-01 Casque VR\n", r.body());
+-    }
+-
+-    @Test
+-    void reservationDeDemonstration() throws Exception {
+-        var r = requete("GET", "/reservations");
+-        assertEquals(200, r.statusCode());
+-        assertTrue(r.body().contains("materiel=CAM-01, demandeur=Equipe demo"));
+-        assertEquals(1, r.body().lines().count());
+-    }
+-
+-    @Test
+-    void cheminInexact() throws Exception {
+-        assertEquals(404, requete("GET", "/health/autre").statusCode());
+-    }
+-
+-    @Test
+-    void methodeInterdite() throws Exception {
+-        var r = requete("POST", "/reservations");
+-        assertEquals(405, r.statusCode());
+-        assertEquals("GET", r.headers().firstValue("Allow").orElseThrow());
+-    }
+-}
+diff --git a/src/test/java/ma/uca/code212/BornesTest.java b/src/test/java/ma/uca/code212/BornesTest.java
+deleted file mode 100644
+--- a/src/test/java/ma/uca/code212/BornesTest.java
++++ /dev/null
+@@ -1,28 +0,0 @@
+-package ma.uca.code212;
+-
+-import java.time.LocalDateTime;
+-import org.junit.jupiter.api.Test;
+-
+-import static org.junit.jupiter.api.Assertions.*;
+-
+-class BornesTest {
+-    private final ServiceReservations service = new ServiceReservations();
+-    private final LocalDateTime debut = LocalDateTime.of(2026, 12, 15, 9, 0);
+-
+-    @Test
+-    void rejetteLesChampsNuls() {
+-        var fin = debut.plusHours(1);
+-        assertThrows(IllegalArgumentException.class, () -> service.reserver(null, "A", debut, fin));
+-        assertThrows(IllegalArgumentException.class, () -> service.reserver("CAM-01", null, debut, fin));
+-        assertThrows(NullPointerException.class, () -> service.reserver("CAM-01", "A", null, fin));
+-        assertThrows(NullPointerException.class, () -> service.reserver("CAM-01", "A", debut, null));
+-        assertTrue(service.lister().isEmpty());
+-    }
+-
+-    @Test
+-    void accepteUnCreneauSeTerminantAuDebutDuSuivant() {
+-        service.reserver("CAM-01", "A", debut, debut.plusHours(1));
+-        service.reserver("CAM-01", "B", debut.minusHours(1), debut);
+-        assertEquals(2, service.lister().size());
+-    }
+-}
+diff --git a/src/test/java/ma/uca/code212/PlanningTest.java b/src/test/java/ma/uca/code212/PlanningTest.java
+deleted file mode 100644
+--- a/src/test/java/ma/uca/code212/PlanningTest.java
++++ /dev/null
+@@ -1,80 +0,0 @@
+-package ma.uca.code212;
+-
+-import java.time.Duration;
+-import java.time.LocalDateTime;
+-import java.util.List;
+-import org.junit.jupiter.api.Test;
+-import ma.uca.code212.Planning.Creneau;
+-
+-import static org.junit.jupiter.api.Assertions.*;
+-
+-class PlanningTest {
+-    private final ServiceReservations service = new ServiceReservations();
+-    private final LocalDateTime jour = LocalDateTime.of(2026, 12, 15, 0, 0);
+-    private final Creneau plage = intervalle(9, 17);
+-    private static final Duration HEURE = Duration.ofHours(1);
+-
+-    private Creneau intervalle(int a, int b) {
+-        return new Creneau(jour.plusHours(a), jour.plusHours(b));
+-    }
+-
+-    private void occuper(int a, int b) {
+-        service.reserver("CAM-01", "A", jour.plusHours(a), jour.plusHours(b));
+-    }
+-
+-    private List<Creneau> libres(Duration minimum) {
+-        return Planning.disponibilites(service, "CAM-01", plage, minimum);
+-    }
+-
+-    @Test
+-    void ignoreLesAutresMateriels() {
+-        service.reserver("VR-01", "B", plage.debut(), plage.fin());
+-        assertEquals(List.of(plage), libres(HEURE));
+-    }
+-
+-    @Test
+-    void trieLesReservationsEtAccepteLaDureeExacte() {
+-        occuper(13, 15);
+-        occuper(10, 11);
+-        assertEquals(List.of(intervalle(9, 10), intervalle(11, 13), intervalle(15, 17)),
+-                     libres(HEURE));
+-        assertEquals(List.of(intervalle(11, 13), intervalle(15, 17)), libres(HEURE.multipliedBy(2)));
+-    }
+-
+-    @Test
+-    void ignoreLesReservationsExterieuresEtAdjacentes() {
+-        occuper(7, 9);
+-        occuper(17, 18);
+-        assertEquals(List.of(plage), libres(HEURE));
+-    }
+-
+-    @Test
+-    void respecteLesBornesDeLaFenetre() {
+-        occuper(8, 10);
+-        occuper(16, 19);
+-        assertEquals(List.of(intervalle(10, 16)), libres(HEURE));
+-    }
+-
+-    @Test
+-    void neProposeRienSiToutEstOccupe() {
+-        occuper(8, 18);
+-        assertTrue(libres(HEURE).isEmpty());
+-    }
+-
+-    @Test
+-    void rejetteLesDureesEtLesFenetresInvalides() {
+-        assertThrows(IllegalArgumentException.class, () -> libres(Duration.ZERO));
+-        assertThrows(IllegalArgumentException.class, () -> libres(HEURE.negated()));
+-        assertThrows(IllegalArgumentException.class, () -> intervalle(10, 9));
+-        assertThrows(NullPointerException.class, () ->
+-            Planning.disponibilites(service, "CAM-01", null, HEURE));
+-    }
+-
+-    @Test
+-    void rejetteLesMaterielsInvalides() {
+-        assertThrows(IllegalArgumentException.class, () ->
+-            Planning.disponibilites(service, "ABSENT", plage, HEURE));
+-        assertThrows(IllegalArgumentException.class, () ->
+-            Planning.disponibilites(service, null, plage, HEURE));
+-    }
+-}
